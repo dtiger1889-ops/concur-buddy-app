@@ -1,4 +1,4 @@
-Concur Buddy — version 2026.11.16.2
+Concur Buddy — version 2026.12.08.1
 
 This filename encodes the currently-committed version so you can tell at a glance
 on GitHub what's published. It must match APP_VERSION in
@@ -10,6 +10,16 @@ Version scheme: YYYY.MM.DD, with an optional .N suffix for a second release the 
 day (e.g. 2026.07.01.2). On every release: bump APP_VERSION and `git mv` this marker
 to the new VERSION_<version>.txt name in the same commit. The newest entry goes first: More ▾ → Check for
 Updates shows every entry newer than the version the person is running.
+
+2026.12.08.1 — NEW: say who still owes a receipt. Each expense has a **Waiting on** box (under Receipt path),
+for example "Sam, from the shared travel account". The list then shows NEEDED: Sam on that row, and Ask for
+Receipts groups its lines under each person's name, so each block can go to the right person. Also: a
+template's vendor (a monthly subscription, say) now joins your vendor list, so it autocompletes like any other;
+the first start of this version adds the ones already missing. FIXES: the Expense form no longer jumps when
+you click between fields (the Expense type and Org alias suggestion lists now float over the form), and in a
+short window those lists stay inside the window and follow their field when you scroll. "Review imported
+expense" shows one field per line, each with its own Keep choice, and keeps Done on screen. The browser
+autofill extension (0.4.3) stops instead of guessing when it can't find the exact expense type.
 
 2026.11.16.2 — FIXES marking several reports Filed at once. With more than one report ticked, Mark Filed
 filed their expenses but left the reports themselves unfiled (or filed only one of them). Now every ticked

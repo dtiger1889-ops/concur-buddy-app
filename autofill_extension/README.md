@@ -30,7 +30,9 @@ in a report:
 3. Export from Concur Buddy (**More ▾ → Export for Autofill…**; receipts ride along — 📎 in the
    popup list). Open the card expense in the report (its edit form).
 4. Extension icon → **Fill** on the matching expense. It fills (v0.4): the **Expense Type
-   dropdown** (searched by code — done FIRST since changing type re-renders the form), the
+   dropdown** (searched by code and picked by its full name, since one code can name several
+   types — done FIRST since changing type re-renders the form; if it can't tell which type, it
+   stops and fills nothing else, so pick the type and press Fill again), the
    editable text fields (business purpose, business name, comment), the checkboxes, the
    **"Is this a Vendor Invoice?" dropdown** (No unless staged as an invoice), a best-effort
    **City** pick, and **drops the embedded receipt into the upload panel** (a real upload

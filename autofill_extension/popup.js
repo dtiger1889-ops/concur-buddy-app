@@ -17,6 +17,12 @@ function showStatus(text) { statusDiv.style.display = 'block'; statusDiv.textCon
 // It must be fully self-contained: no closures, no chrome.* APIs; cfg carries the selector map.
 // Async: combobox filling has to wait for Concur's dropdowns to render; executeScript awaits it.
 async function pageFill(expense, cfg) {
+  // One fill at a time PER PAGE: the popup's own lock dies when the popup closes, but this runs on in the page.
+  if (window.__cbFillRunning) return { ok: false, error: 'A fill is still running on this page. Wait for it to finish, then try again.' };
+  window.__cbFillRunning = true;
+  try { return await pageFillOnce(expense, cfg); } finally { window.__cbFillRunning = false; }
+
+async function pageFillOnce(expense, cfg) {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   function setVal(el, val) {
     const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -44,7 +50,9 @@ async function pageFill(expense, cfg) {
     }
     return null;
   }
-  async function fillCombo(spec, wantText, matchFn) {
+  // choose (optional): given the visible options, returns the one to press, a string (stop and report it),
+  // or null (keep waiting for the list). Without it, the first option matchFn accepts is pressed.
+  async function fillCombo(spec, wantText, matchFn, choose) {
     const root = comboRoot(spec);
     if (!root) return 'not found on page';
     const opener = root.matches('input,[role="combobox"]') ? root : (root.querySelector('input,[role="combobox"]') || root);
@@ -63,7 +71,8 @@ async function pageFill(expense, cfg) {
       const opts = [...document.querySelectorAll('[role="option"],[role="listbox"] li')]
         .filter(o => o.offsetWidth || o.offsetHeight);
       if (opts.length) sawOptions = true;
-      const hit = opts.find(o => match(o.textContent.trim()));
+      const hit = choose ? choose(opts) : opts.find(o => match(o.textContent.trim()));
+      if (typeof hit === 'string') return hit;
       if (hit) { press(hit); await sleep(300); return 'set to "' + hit.textContent.trim().slice(0, 50) + '"'; }
     }
     return sawOptions ? 'dropdown opened but no option matched "' + wantText + '"' : 'dropdown did not open';
@@ -74,12 +83,42 @@ async function pageFill(expense, cfg) {
   }
   const combos = {};
   // Expense type FIRST — changing it re-renders the whole form, which would wipe later fills.
+  // A GL code can name SEVERAL Concur types (one code for both "Local Transit" and "Car Mileage"), so the
+  // code alone never decides: with more than one option carrying the code, only the one whose name matches the
+  // staged label is pressed, and with no such option the fill stops and says so instead of taking the first.
+  // The name is compared WHOLE (what follows the code), never as a substring: one code can name both
+  // "TEAM TRAVEL" and "MILEAGE-TEAM TRAVEL", and the first is inside the second.
+  // If the type can't be set, NOTHING else is filled: picking the type afterwards re-renders the form and
+  // would wipe whatever was typed after it.
   if (expense.expense_type_code) {
-    const code = expense.expense_type_code;
+    const code = String(expense.expense_type_code);
+    const norm = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const label = norm(expense.expense_type_label);
+    const nameOf = t => {  // the type name after its code: "12345-LOCAL TRANSIT" -> "local transit"
+      const n = norm(t), i = n.indexOf(code.toLowerCase());
+      return i < 0 ? n : n.slice(i + code.length).replace(/^[\s\-–—:]+/, '').trim();
+    };
+    const sameType = t => norm(t).includes(code.toLowerCase()) && nameOf(t) === label;
     const already = (comboRoot(cfg.COMBOS.expenseType) || {}).textContent || '';
-    combos.expenseType = already.includes(code)
-      ? 'already ' + code
-      : await fillCombo(cfg.COMBOS.expenseType, code, t => t.startsWith(code + '-') || t.includes(code));
+    const chooseType = opts => {
+      const withCode = opts.filter(o => o.textContent.includes(code));
+      if (!withCode.length) return null;
+      if (!label) return withCode.length === 1 ? withCode[0] : 'ambiguous: ' + withCode.length + ' types share ' + code + ' and Concur Buddy has no type name for this expense, pick it yourself';
+      const exact = withCode.filter(o => sameType(o.textContent));
+      if (exact.length === 1) return exact[0];
+      if (withCode.length === 1) return null;  // a lone wrong-named option: keep waiting for the list to settle
+      return 'ambiguous: ' + withCode.length + ' types share ' + code + ' and none is exactly "' + expense.expense_type_label + '", pick it yourself';
+    };
+    if (already.includes(code) && (label ? sameType(already) : true)) {
+      combos.expenseType = 'already ' + code + (label ? '' : ' (Concur Buddy has no type name for it: check it is the right one)');
+    } else {
+      combos.expenseType = await fillCombo(cfg.COMBOS.expenseType, code, null, chooseType);
+      // 'not found on page' is selector drift, not a wrong type: the rest still fills, as before, and says so.
+      if (!/^set to |^not found on page/.test(combos.expenseType)) {
+        return { ok: false, error: 'Expense type ' + code + ': ' + combos.expenseType +
+                 '. Nothing else was filled. Pick the type in Concur, then press Fill again.' };
+      }
+    }
     await sleep(800);  // let the per-type form settle
   }
 
@@ -130,6 +169,7 @@ async function pageFill(expense, cfg) {
   return { ok: true, filled, locked, missing, emptyInExport, combos, receipt,
            manual: { payment_type: mf.payment_type, invoice_number: mf.invoice_number, attendees: mf.attendees } };
 }
+}
 
 function render(data) {
   listDiv.replaceChildren();
@@ -148,7 +188,17 @@ function render(data) {
   }
 }
 
+// One fill at a time: a second click while a fill runs would type into the same dropdowns at once.
+let busy = false;
+function setFillButtons(enabled) { for (const b of listDiv.querySelectorAll('button')) b.disabled = !enabled; }
+
 async function fill(exp) {
+  if (busy) return;
+  busy = true; setFillButtons(false);
+  try { await fillOnce(exp); } finally { busy = false; setFillButtons(true); }
+}
+
+async function fillOnce(exp) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !/^https:\/\/us2\.concursolutions\.com\//.test(tab.url || '')) {
     showStatus('Switch to your Concur tab (us2.concursolutions.com) first.'); return;

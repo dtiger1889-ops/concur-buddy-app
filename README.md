@@ -461,7 +461,7 @@ line says what kind of field it is:
 |---|---|---|
 | **LOCKED** — transaction date, vendor name, amount, payment type, currency | Concur's copy is used | No. Concur greys these out because they come from the card feed (the charge as the card company reported it) |
 | **FILL** — empty in Concur Buddy | Concur's value fills it in | No — there is nothing to lose |
-| **DECIDE** — both copies have a value and they differ | You pick *Mine* or *Concur* | **Yes** — per field, or all at once with *Use Concur's* / *Keep mine* |
+| **DECIDE** — both copies have a value and they differ | You pick *Mine* or *Concur's* on that field's own line | **Yes** — per field; with two or more, *All Concur's* / *All mine* sets every DECIDE line at once (LOCKED and FILL lines don't change) |
 
 Fields you pick default to **keeping your Concur Buddy value**. The expense type's *code and name* count as one
 field, so a merge can never mint a code/name pair that exists in neither system.
@@ -597,6 +597,20 @@ turns the ticked expenses into plain text built for that email:
 Vendor, amount, date — the three things the other person needs to *find* the receipt, and nothing about Concur
 that would only confuse them. No tabs and no aligned columns, because both collapse when pasted into Gmail or
 Outlook. Edit the text in the box first if you want, then **Copy to clipboard** and paste it into your email.
+
+**Waiting on someone?** Each expense has a **Waiting on** box (under Receipt path) for who still owes the receipt,
+for example *Sam, from the shared travel account*. The list then shows **NEEDED: Sam** on that row, and Ask for
+Receipts groups the lines under each person's name, so each block can go to the right person:
+
+```
+Sam:
+• Sample Conference Center — $512.00 — Jul 17, 2026 (from the shared travel account)
+
+Everyone else:
+• Example Parking Garage — $150.00 — Jul 24, 2026
+
+2 receipts, $662.00 total
+```
 
 With nothing ticked it offers the expenses already marked **NEEDED**. To tick those yourself, click the
 home-screen counter or use **More ▾ → Select the receipts I am owed**.

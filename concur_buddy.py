@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 
 APP_TITLE = "Concur Buddy"
-APP_VERSION = "2026.11.16.2"  # date-based (YYYY.MM.DD; append .N for an Nth release same day). Shown in the title bar
+APP_VERSION = "2026.12.08.1"  # date-based (YYYY.MM.DD; append .N for an Nth release same day). Shown in the title bar
 # + footer, and mirrored by the repo-root VERSION_<APP_VERSION>.txt marker so GitHub shows it at a glance.
 # Bump this AND rename the marker together on every release — dev/run_tests.py fails if they diverge.
 DB_NAME = "concur_buddy.sqlite3"
@@ -785,13 +785,19 @@ class VScrollFrame(ttk.Frame):
         self.canvas=tk.Canvas(self, highlightthickness=0, borderwidth=0, width=1, height=1)
         self.canvas.grid(row=0, column=0, sticky='nsew')
         self.vsb=ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.configure(yscrollcommand=self._yset)
         self.inner=ttk.Frame(self.canvas, **inner_kw)
         self._win=self.canvas.create_window(0, 0, window=self.inner, anchor='nw')
         self.canvas.bind('<Configure>', self._sync)
         top=self.winfo_toplevel()
         top.bind('<MouseWheel>', self._wheel, add='+')
         top.bind('<FocusIn>', self._reveal, add='+')  # Tab into an off-screen field scrolls it into view
+    def _yset(self, first, last):
+        """The canvas reports every scroll here. Besides the scrollbar, tell the window the form moved, so a
+        floating suggestion list (FloatingListPicker) can follow its entry or close."""
+        self.vsb.set(first, last)
+        try: self.event_generate('<<FormScrolled>>', when='tail')
+        except Exception: pass
     def fit_content(self):
         """Ask for the inner form's full natural size, so fit_to_screen sizes the dialog to the whole form."""
         self.inner.update_idletasks()
@@ -1049,6 +1055,9 @@ class Store:
         # Set when a Concur export import creates or updates the expense. "Update existing" offers every
         # expense still without it, so one staged under a different amount can still be linked by hand.
         if 'export_matched_at' not in cols: self.execute("ALTER TABLE expenses ADD COLUMN export_matched_at TEXT DEFAULT ''")
+        # Who still owes this expense's receipt ("Sam, from the shared travel account"). Shown on NEEDED rows and used to
+        # group the Ask for Receipts list. Concur Buddy's own note: never written into a Concur file.
+        if 'receipt_from' not in cols: self.execute("ALTER TABLE expenses ADD COLUMN receipt_from TEXT DEFAULT ''")
         # The personal payment type is named the way a Concur export names it, so an import and a hand entry agree.
         for tbl in ('expenses', 'cards'):   # a very old database may not have the column yet
             if 'payment_type' in [r['name'] for r in self.rows(f"PRAGMA table_info({tbl})")]:
@@ -1071,19 +1080,29 @@ class Store:
         if self.scalar('SELECT COUNT(*) FROM templates') == 0:
             for name, fields in TEMPLATE_SEED:
                 self.execute('INSERT OR IGNORE INTO templates(name,vendor,fields,is_default) VALUES(?,?,?,1)', (name, fields.get('vendor',''), json.dumps(fields)))
+                self.add_template_vendor(fields.get('vendor',''), fields)
         # One-time top-up for DBs seeded by an older build that only had the single "Uber ride" default:
         # add the newer common-vendor templates once (guarded by a flag so a user who deletes one keeps it gone).
         elif self.get_setting('seed_templates_v2') is None:
             for name, fields in TEMPLATE_SEED:
                 if not self.row('SELECT id FROM templates WHERE name=?', (name,)):
                     self.execute('INSERT INTO templates(name,vendor,fields,is_default) VALUES(?,?,?,1)', (name, fields.get('vendor',''), json.dumps(fields)))
+                    self.add_template_vendor(fields.get('vendor',''), fields)
         if self.get_setting('seed_templates_v2') is None:
             self.set_setting('seed_templates_v2', '1')
         if self.get_setting('seed_templates_v3') is None:
             for name, fields in TEMPLATE_SEED:
                 if name in TEMPLATE_SEED_V3 and not self.row('SELECT id FROM templates WHERE name=?', (name,)):
                     self.execute('INSERT INTO templates(name,vendor,fields,is_default) VALUES(?,?,?,1)', (name, fields.get('vendor',''), json.dumps(fields)))
+                    self.add_template_vendor(fields.get('vendor',''), fields)
             self.set_setting('seed_templates_v3', '1')
+        # One-time backfill: templates made before a template's vendor joined the vendor list (the "subscription
+        # I use every month that isn't in my vendors" gap). Runs once per database, flag-guarded like the seeds
+        # above, so a vendor you delete later stays deleted even while its template remains. Insert-only.
+        if self.get_setting('vendors_from_templates_v1') is None:
+            for r in self.rows('SELECT vendor,fields FROM templates ORDER BY id'):
+                self.add_template_vendor(r['vendor'], r['fields'])
+            self.set_setting('vendors_from_templates_v1', '1')
         # One-time seed of known recurring vendors, so they exist (and autocomplete) even in a DB created
         # before this list. Guarded by a flag so a vendor the user later deletes stays gone — same contract
         # as the template seed above.
@@ -1153,6 +1172,18 @@ class Store:
             if code: self.execute('UPDATE vendors SET last_code=?, last_label=? WHERE name=?', (code,label,name))
         else:
             self.execute('INSERT INTO vendors(name,last_code,last_label) VALUES(?,?,?)', (name,code,label))
+    def add_template_vendor(self, vendor, fields=None):
+        """A template's vendor joins the vendor list, carrying the template's expense type, so a vendor you only
+        ever reach through a template (a monthly subscription) still autocomplete and shows in the glossary.
+        Insert-only: a vendor already on the list keeps its own favorite, notes and remembered code."""
+        name=q(vendor).strip()
+        if not name: return
+        if isinstance(fields, str):
+            try: fields=json.loads(fields) if fields else {}
+            except Exception: fields={}
+        if not isinstance(fields, dict): fields={}
+        self.execute('INSERT OR IGNORE INTO vendors(name,last_code,last_label) VALUES(?,?,?)',
+                     (name, q(fields.get('expense_type_code')).strip(), q(fields.get('expense_type_label')).strip()))
     def upsert_contact(self, c):
         """Insert or top-up one contact. Never blanks a field you already filled in from a thinner paste."""
         row=self.row('SELECT * FROM contacts WHERE last_name=? AND first_name=? AND email=?',
@@ -1200,10 +1231,12 @@ class Store:
             self.execute('UPDATE templates SET vendor=?,fields=?,is_default=? WHERE id=?', (vendor, body, flag, existing['id']))
         else:
             self.execute('INSERT INTO templates(name,vendor,fields,is_default) VALUES(?,?,?,?)', (name, vendor, body, is_default or 0))
+        self.add_template_vendor(vendor, body)
         return True
     def update_template(self, tpl_id, name, vendor, fields):
         """Update an existing template BY ID (lets the editor rename without losing the row)."""
         self.execute('UPDATE templates SET name=?,vendor=?,fields=? WHERE id=?', (q(name).strip(), q(vendor).strip(), json.dumps(fields), tpl_id))
+        self.add_template_vendor(vendor, fields)
 _FIRST_RUN = first_run_needed()  # capture BEFORE the Store creates the default DB file
 _SUPPRESS_PROMPTS = bool(os.getenv('CONCUR_BUDDY_SUPPRESS_PROMPTS'))  # set by selfcheck/headless tests to skip modal dialogs
 S = None  # the live Store; created by open_store() (after the optional first-run location prompt)
@@ -1791,7 +1824,120 @@ def _why_label(reasons):
     seen=set(); uniq=[b for b in bits if not (b in seen or seen.add(b))]
     return ('matches ' + ', '.join(uniq[:2])) if uniq else ''
 
-class CodePicker(ttk.Frame):
+class FloatingListPicker(ttk.Frame):
+    """Shared show/hide plumbing for an entry with a suggestion list that FLOATS over the form (`place`).
+
+    A list packed into the picker's own frame takes a layout row, so opening it shoves every field below it
+    down and closing it yanks them back: the Expense form visibly jerked each time focus landed on Expense
+    type or Org alias (reported 2026-11-23). Floating it leaves the form still. The list closes once focus has
+    left the picker altogether (deferred, so a click on a suggestion or the button still lands)."""
+    def _float_init(self, rows):
+        self.lb=tk.Listbox(self.winfo_toplevel(), height=rows, exportselection=False)
+        # A pending deferred hide MUST die with the widget: closing the dialog within 150ms of a
+        # focus-out otherwise leaves Tk holding a callback whose command no longer exists, and it
+        # logs `invalid command name "...<lambda>"` from the event loop.
+        self._hide_job=None; self._place_job=None
+        self.bind('<Destroy>', self._on_destroy, add='+')
+        # An open list is placed in window coordinates, so it must follow when the window is resized or the
+        # form scrolls under it (VScrollFrame fires <<FormScrolled>>). A toplevel binding also sees its children's
+        # events; _follow is cheap when the list is closed. _on_destroy removes only THESE lines: in Python 3.11
+        # unbind(seq, funcid) drops EVERY binding on that sequence, including other widgets' on the same toplevel.
+        top=self.winfo_toplevel()
+        self._top_binds=[(seq, top.bind(seq, self._follow, add='+')) for seq in ('<Configure>', '<<FormScrolled>>')]
+    def _watch_leave(self, *widgets):
+        """Run the leave check when focus leaves ANY focusable part of the picker (entry, button, list), not
+        just the entry: Tab from the entry to the button and then away used to leave the list open."""
+        for w in (self.entry, self.lb) + widgets: w.bind('<FocusOut>', self._maybe_hide, add='+')
+    def _position(self):
+        """Open below the entry; when the window has too little room below (a field near the bottom of a short
+        window), open above it if there is more room there. Either way the list is cut to the room it has, so
+        it does not run past the window's edge. `_follow` re-runs this after a resize or a scroll."""
+        top=self.winfo_toplevel()
+        x=self.entry.winfo_rootx()-top.winfo_rootx()
+        ey=self.entry.winfo_rooty()-top.winfo_rooty(); eh=self.entry.winfo_height()
+        want=self.lb.winfo_reqheight(); below=top.winfo_height()-(ey+eh); above=ey
+        w=max(self.entry.winfo_width(), 120)
+        if want <= below or below >= above:
+            self.lb.place(in_=top, x=x, y=ey+eh, width=w, height=max(1, min(want, below)))
+        else:
+            h=min(want, above); self.lb.place(in_=top, x=x, y=ey-h, width=w, height=h)
+        self.lb.lift()
+    def _show(self):
+        try: self._position()
+        except Exception:
+            self.hide(); return  # geometry not realized yet — better no list than a stray one in the corner
+        # Focusing a field can scroll the form (VScrollFrame._reveal runs after this picker's own FocusIn),
+        # so line the list up again once that has settled.
+        self._cancel_job('_place_job'); self._place_job=self.after_idle(self._settle)
+    def _follow(self, e=None):
+        try:
+            if self.winfo_exists() and self.lb.winfo_manager()=='place' and not self._place_job:
+                self._place_job=self.after_idle(self._settle)
+        except Exception: pass
+    def _entry_in_view(self):
+        """False once the form has scrolled the entry out of its scroll area (a canvas clips what it holds)."""
+        ey=self.entry.winfo_rooty(); eb=ey+self.entry.winfo_height(); w=self.entry.master
+        while w is not None and w is not self.winfo_toplevel():
+            if isinstance(w, tk.Canvas):
+                cy=w.winfo_rooty()
+                if eb <= cy or ey >= cy+w.winfo_height(): return False
+            w=w.master
+        return True
+    def _settle(self):
+        self._place_job=None
+        try:
+            if not (self.winfo_exists() and self.lb.winfo_manager()=='place'): return
+            if self._entry_in_view(): self._position()
+            else: self.hide()
+        except Exception: pass
+    def hide(self):
+        try: self.lb.place_forget()
+        except Exception: pass
+    def visible(self):
+        return bool(self.lb.winfo_ismapped())
+    def _owns(self, w):
+        """True when `w` is part of this picker — the entry, its button, or the floating list."""
+        if w is None: return False          # focus left the app entirely; not our business
+        if w is self.lb or w is self.entry: return True
+        me=str(self); wp=str(w)
+        return wp==me or wp.startswith(me+'.')
+    def _maybe_hide(self, e=None):
+        """Close the list only once focus has left the picker ALTOGETHER.
+
+        Deferred because clicking a suggestion (or the button) fires the entry's FocusOut first, so an
+        immediate hide would kill the click. And the test is "does anything in this picker still have
+        focus", not "is the listbox focused": while the list is open the caret normally sits in the ENTRY,
+        so the narrower test closed the list ~150ms after ▾ opened it — reported from live use 2026-08-31
+        as the dropdown shutting instantly."""
+        self._cancel_hide()
+        self._hide_job=self.after(150, self._hide_if_unfocused)
+    def _hide_if_unfocused(self):
+        self._hide_job=None
+        try:
+            if not self.winfo_exists(): return
+        except Exception: return
+        if not self._owns(self.focus_get()): self.hide()
+    def _cancel_job(self, attr):
+        if getattr(self, attr, None):
+            try: self.after_cancel(getattr(self, attr))
+            except Exception: pass
+            setattr(self, attr, None)
+    def _cancel_hide(self, e=None):
+        self._cancel_job('_hide_job')
+    def _on_destroy(self, e=None):
+        if e is not None and e.widget is not self: return
+        self._cancel_job('_hide_job'); self._cancel_job('_place_job')
+        try: self.lb.destroy()  # it lives on the toplevel, so it would outlive a picker destroyed on its own
+        except Exception: pass
+        try:   # the toplevel's follow bindings too, keeping every other widget's lines on those sequences
+            top=self.winfo_toplevel()
+            for seq, fid in getattr(self, '_top_binds', ()):
+                top.bind(seq, '\n'.join(l for l in (top.bind(seq) or '').split('\n') if fid not in l))
+                top.deletecommand(fid)
+            self._top_binds=[]
+        except Exception: pass
+
+class CodePicker(FloatingListPicker):
     """Find-the-right-expense-type box. Type anything — a number, the official name, or the everyday word
     you actually think in ('clothing', 'swag', 'taxi', 'flight') — and it searches code + name + tags +
     notes at once, expands common words to the institutional terms (so 'clothing' also finds a promotion-
@@ -1803,9 +1949,10 @@ class CodePicker(ttk.Frame):
         self._results=[]; self._last_words=[]
         top=ttk.Frame(self); top.pack(fill='x')
         self.entry=ttk.Entry(top, textvariable=code_var); self.entry.pack(side='left', fill='x', expand=True)
-        ttk.Button(top, text='★ Favorites', width=11, command=self.show_favorites).pack(side='left')
-        self.lb=tk.Listbox(self, height=7); self.lb.pack(fill='x'); self.lb.pack_forget()
+        fav=ttk.Button(top, text='★ Favorites', width=11, command=self.show_favorites); fav.pack(side='left')
+        self._float_init(7)
         self.entry.bind('<KeyRelease>', self.search); self.entry.bind('<FocusIn>', self.search); self.lb.bind('<<ListboxSelect>>', self.pick)
+        self._watch_leave(fav)
     def show_favorites(self):
         self.code_var.set(''); self.entry.focus_set(); self.search()
     def _vendor_name(self):
@@ -1851,7 +1998,7 @@ class CodePicker(ttk.Frame):
                 key=(r['code'], r['name'])
                 if key in shown: continue
                 self.lb.insert('end', f"★ {key[0]} — {key[1]}"); self._results.append(key); shown.add(key)
-        self.lb.pack(fill='x') if self.lb.size() else self.lb.pack_forget()
+        self._show() if self.lb.size() else self.hide()
     def pick(self, e=None):
         sel=self.lb.curselection()
         if not sel or sel[0]>=len(self._results): return  # the 'no match' hint row isn't pickable
@@ -1859,7 +2006,7 @@ class CodePicker(ttk.Frame):
         r=S.row('SELECT * FROM expense_codes WHERE code=? AND name=?',(code,name)) or S.row('SELECT * FROM expense_codes WHERE code=?',(code,))
         if r:
             self.code_var.set(r['code']); self.label_var.set(r['name']); self._learn(r['code'], r['name'])
-        self.lb.pack_forget()
+        self.hide()
     def _learn(self, code, name):
         """Remember the everyday word you searched as a tag on the code you chose, so the same search is a
         direct hit next time. Only genuinely-new words (>=3 letters, not already in the code/name/tags) are
@@ -1875,7 +2022,7 @@ class CodePicker(ttk.Frame):
         S.execute('UPDATE expense_codes SET tags=? WHERE code=? AND name=?',
                   ((tags+', ' if tags else '')+', '.join(add), code, name))
 
-class OraclePicker(ttk.Frame):
+class OraclePicker(FloatingListPicker):
     """Autocomplete for org/oracle aliases. Clicking the box lists what you already have (favourites first) —
     it used to search only on a keystroke, which made every existing code unreachable unless you already knew
     how it started. New values still grow the list when the record is saved."""
@@ -1883,9 +2030,10 @@ class OraclePicker(ttk.Frame):
         super().__init__(master); self.value_var=value_var
         row=ttk.Frame(self); row.pack(fill='x')
         self.entry=ttk.Entry(row, textvariable=value_var); self.entry.pack(side='left', fill='x', expand=True)
-        ttk.Button(row, text='▾', width=3, command=self.show_all).pack(side='left')
-        self.lb=tk.Listbox(self, height=6); self.lb.pack(fill='x'); self.lb.pack_forget()
+        drop=ttk.Button(row, text='▾', width=3, command=self.show_all); drop.pack(side='left')
+        self._float_init(6)
         self.entry.bind('<KeyRelease>', self.search); self.entry.bind('<FocusIn>', self.search)
+        self._watch_leave(drop)
         self.lb.bind('<<ListboxSelect>>', self.pick)
     def show_all(self):
         self.value_var.set(''); self.entry.focus_set(); self.search()
@@ -1894,14 +2042,14 @@ class OraclePicker(ttk.Frame):
         rows=S.rows("SELECT code,name FROM oracle_codes WHERE code LIKE ? OR name LIKE ? ORDER BY favorite DESC, code, name LIMIT 20",
                     ('%'+term+'%', '%'+term+'%'))
         for r in rows: self.lb.insert('end', f"{r['code']} — {r['name']}" if r['code'] else r['name'])
-        self.lb.pack(fill='x') if rows else self.lb.pack_forget()
+        self._show() if rows else self.hide()
     def pick(self, e=None):
         sel=self.lb.curselection()
         if not sel: return
         val=self.lb.get(sel[0]); code=val.split(' — ')[0] if ' — ' in val else ''
-        self.value_var.set(code or val); self.lb.pack_forget()
+        self.value_var.set(code or val); self.hide()
 
-class VendorPicker(ttk.Frame):
+class VendorPicker(FloatingListPicker):
     """Type-ahead on the Vendor field itself.
 
     The field used to be a bare Entry: vendor search existed only in the separate Vendor Glossary window,
@@ -1921,17 +2069,12 @@ class VendorPicker(ttk.Frame):
         self.entry=ttk.Entry(self, textvariable=value_var); self.entry.pack(side='left', fill='x', expand=True)
         b=ttk.Button(self, text='▾', width=3, command=self.show_all); b.pack(side='left')
         Tooltip(b, 'Vendors you have used before — favourites first, then most recently used.')
-        self.lb=tk.Listbox(self.winfo_toplevel(), height=self.ROWS, exportselection=False)
+        self._float_init(self.ROWS)
         self.lb.bind('<<ListboxSelect>>', self.pick); self.lb.bind('<Return>', self.pick)
         self.entry.bind('<KeyRelease>', self._typed)
         self.entry.bind('<Down>', self._into_list)
         self.entry.bind('<Escape>', self._escape)
-        self.entry.bind('<FocusOut>', self._maybe_hide, add='+')
-        # A pending deferred hide MUST die with the widget: closing the dialog within 150ms of a
-        # focus-out otherwise leaves Tk holding a callback whose command no longer exists, and it
-        # logs `invalid command name "...<lambda>"` from the event loop.
-        self._hide_job=None
-        self.bind('<Destroy>', self._cancel_hide)
+        self._watch_leave(b)
     # ---- data -------------------------------------------------------------------------------
     def _matches(self, term):
         return S.rows("SELECT v.name, v.favorite, v.last_code, v.last_label, "
@@ -1947,19 +2090,6 @@ class VendorPicker(ttk.Frame):
         self.lb.delete(0,'end'); self._names=[q(r['name']) for r in rows]
         for r in rows: self.lb.insert('end', self._label(r))
         self._show() if rows else self.hide()
-    def _show(self):
-        top=self.winfo_toplevel()
-        try:
-            x=self.entry.winfo_rootx()-top.winfo_rootx()
-            y=self.entry.winfo_rooty()-top.winfo_rooty()+self.entry.winfo_height()
-            self.lb.place(in_=top, x=x, y=y, width=max(self.entry.winfo_width(), 120)); self.lb.lift()
-        except Exception:
-            self.hide()  # geometry not realized yet — better no list than a stray one in the corner
-    def hide(self):
-        try: self.lb.place_forget()
-        except Exception: pass
-    def visible(self):
-        return bool(self.lb.winfo_ismapped())
     # ---- events -----------------------------------------------------------------------------
     def _typed(self, e=None):
         if e is not None and e.keysym in ('Up','Down','Return','Escape','Tab'): return
@@ -1976,33 +2106,6 @@ class VendorPicker(ttk.Frame):
     def _escape(self, e=None):
         # Only swallow Esc when the list is actually open, so Esc still closes the dialog otherwise.
         if self.visible(): self.hide(); return 'break'
-    def _owns(self, w):
-        """True when `w` is part of this picker — the entry, the ▾ button, or the floating list."""
-        if w is None: return False          # focus left the app entirely; not our business
-        if w is self.lb or w is self.entry: return True
-        me=str(self); wp=str(w)
-        return wp==me or wp.startswith(me+'.')
-    def _maybe_hide(self, e=None):
-        """Close the list only once focus has left the picker ALTOGETHER.
-
-        Deferred because clicking a suggestion (or the ▾ button) fires the entry's FocusOut first, so an
-        immediate hide would kill the click. And the test is "does anything in this picker still have
-        focus", not "is the listbox focused": while the list is open the caret normally sits in the ENTRY,
-        so the narrower test closed the list ~150ms after ▾ opened it — reported from live use 2026-08-31
-        as the dropdown shutting instantly."""
-        self._cancel_hide()
-        self._hide_job=self.after(150, self._hide_if_unfocused)
-    def _hide_if_unfocused(self):
-        self._hide_job=None
-        try:
-            if not self.winfo_exists(): return
-        except Exception: return
-        if not self._owns(self.focus_get()): self.hide()
-    def _cancel_hide(self, e=None):
-        if getattr(self, '_hide_job', None):
-            try: self.after_cancel(self._hide_job)
-            except Exception: pass
-            self._hide_job=None
     def pick(self, e=None):
         sel=self.lb.curselection()
         if not sel: return
@@ -2136,7 +2239,11 @@ class ExpenseDialog(tk.Toplevel):
                 ab_btn=ttk.Button(frm,text='Address book…',command=self.pick_attendees); ab_btn.grid(row=row,column=1,sticky='w',pady=(0,4)); row+=1
                 Tooltip(ab_btn, 'Pick attendees you have used before (or paste new ones in), then export the file '
                                 'Concur\'s importer wants.')
-        add('Receipt path', ttk.Entry(frm, textvariable=v('receipt_path',''))); add('Invoice path', ttk.Entry(frm, textvariable=v('invoice_path','')))
+        add('Receipt path', ttk.Entry(frm, textvariable=v('receipt_path','')))
+        waiting=ttk.Entry(frm, textvariable=v('receipt_from','')); add('Waiting on', waiting)
+        Tooltip(waiting, 'Who still owes you this receipt, e.g. "Sam, from the shared travel account". It shows on the '
+                         'main list next to NEEDED, and Ask for Receipts groups the list by person.')
+        add('Invoice path', ttk.Entry(frm, textvariable=v('invoice_path','')))
         add('Invoice number', ttk.Entry(frm, textvariable=v('invoice_number','')))
         self.form_scroll.fit_content()
         fit_to_screen(self, min_w=820, min_h=520)
@@ -2345,8 +2452,8 @@ class ExpenseDialog(tk.Toplevel):
     def save(self, close=True):
         if not self.txt('vendor').strip(): messagebox.showwarning('Required','Vendor name is required.', parent=self); return False
         self._rename_organized_files()  # keep the organized receipt/invoice filename in sync with vendor/amount/date
-        keys=['transaction_date','vendor','amount','amount_after_fee','currency','status','expense_type_code','expense_type_label','business_purpose','business_name','city','state','country','payment_type','oracle_alias','comment','loose_notes','attendees','receipt_path','invoice_path','invoice_number','ocr_text']
-        vals={k:self.txt(k) for k in keys}; vals.update({k:self.vars[k].get() for k in ['is_vendor_invoice','personal_no_reimburse','missing_receipt_ack']}); vals['user_id']=self.user_map[self.user_var.get()]
+        keys=['transaction_date','vendor','amount','amount_after_fee','currency','status','expense_type_code','expense_type_label','business_purpose','business_name','city','state','country','payment_type','oracle_alias','comment','loose_notes','attendees','receipt_path','invoice_path','invoice_number','receipt_from','ocr_text']
+        vals={k:self.txt(k) for k in keys}; vals['receipt_from']=vals['receipt_from'].strip(); vals.update({k:self.vars[k].get() for k in ['is_vendor_invoice','personal_no_reimburse','missing_receipt_ack']}); vals['user_id']=self.user_map[self.user_var.get()]
         for nk in ('amount','amount_after_fee'): vals[nk]=float(clean_number(vals.get(nk)))  # store numbers, never '1,405.00'
         vals['report_id']=self.report_map.get(self.report_var.get())  # chosen report, or None when '(No report)'
         if self.exp_id: S.execute('UPDATE expenses SET '+', '.join([f'{k}=?' for k in vals])+' WHERE id=?', tuple(vals.values())+(self.exp_id,))
@@ -2846,14 +2953,36 @@ class AssignReportDialog(tk.Toplevel):
 def receipt_request_text(rows, include_total=True):
     """Plain text for chasing receipts by email. Deliberately dumb formatting: no tabs, no aligned columns,
     no markdown — those all fall apart when pasted into Gmail or Outlook. One expense per line, in the only
-    three facts the other person needs to FIND the receipt (vendor, amount, date). Nothing about Concur."""
+    three facts the other person needs to FIND the receipt (vendor, amount, date). Nothing about Concur.
+    When any expense says who it is waiting on, the lines are grouped under each person's name."""
     def when(d):
         try: return datetime.strptime(q(d)[:10], '%Y-%m-%d').strftime('%b %-d, %Y')
         except Exception:
             try: return datetime.strptime(q(d)[:10], '%Y-%m-%d').strftime('%b %d, %Y').replace(' 0', ' ')
             except Exception: return q(d)
-    lines=[f"• {q(r['vendor']).strip() or '(no vendor)'} — ${money_part(r['amount'])} — {when(r['transaction_date'])}"
-           for r in rows]
+    def line(r, note=''):
+        return (f"• {q(r['vendor']).strip() or '(no vendor)'} — ${money_part(r['amount'])} — {when(r['transaction_date'])}"
+                + (f" ({note})" if note else ''))
+    def waiting_on(r):
+        return q(r['receipt_from']).strip() if 'receipt_from' in r.keys() else ''
+    if not any(waiting_on(r) for r in rows):
+        lines=[line(r) for r in rows]   # nobody named: exactly the list it has always been
+    else:
+        # Grouped by WHO, so each block can go to the person who has those receipts. "Sam, from the shared
+        # travel account" files under Sam, and the rest of what was typed rides on that line as a reminder.
+        groups={}; heads={}; nobody=[]
+        for r in rows:
+            who, _, note = waiting_on(r).partition(',')
+            who=' '.join(who.split()); note=note.strip()
+            if not who: nobody.append(r); continue
+            key=who.casefold(); heads.setdefault(key, who)
+            groups.setdefault(key, []).append(line(r, note))
+        lines=[]
+        for key, group in groups.items():
+            if lines: lines.append('')
+            lines.append(f"{heads[key]}:"); lines.extend(group)
+        if nobody:
+            lines.append(''); lines.append('Everyone else:'); lines.extend(line(r) for r in nobody)
     if include_total and rows:
         total=sum(abs(float(r['amount'] or 0)) for r in rows)
         lines.append('')
@@ -3603,7 +3732,10 @@ class ImportRowDialog(tk.Toplevel):
     """Review ONE imported row: pick which staged expense it is, then choose a side for EVERY field that
     differs — one row per field, in a plain comparison table. Nothing is forced: the card-fed fields just
     default to the export (Concur greys them out, so its copy is the one that matches the card statement)."""
-    WRAP = 165  # value-column width; every cell wraps inside it so the table can't overflow sideways
+    WRAP = 140  # value-column width; every cell wraps inside it so the table can't overflow sideways
+    # Column minimum widths: chip, Field, two value columns, Keep. With the frame and cell padding they add up to
+    # just under the 600px a 620px-wide dialog has inside, so the Keep cell is never pushed off the right edge.
+    COLS = (62, 116, WRAP, WRAP, 104)
     def __init__(self, master, plan, on_done=None):
         super().__init__(master); self.title('Review imported expense'); self.transient(master); self.grab_set()
         self.plan=plan; self.on_done=on_done; self.row=plan['row']; self.choice_vars={}
@@ -3633,20 +3765,26 @@ class ImportRowDialog(tk.Toplevel):
             self.lb.insert('end', f"#{e['id']}   {q(e['transaction_date'])}   {q(e['vendor'])}   {money_part(e['amount'])}{tail}")
         at=0 if plan['action']!='merge' else 1+plan['cand_index']
         self.lb.selection_set(at); self.lb.see(at)
-        self.lb.bind('<<ListboxSelect>>', lambda e: self.build_fields())
-        self.fields=ttk.Frame(self,padding=(10,8)); self.fields.pack(fill='both',expand=True)
-        bar=FlowBar(self,padding=8); bar.pack(side='bottom',fill='x')
+        self.lb.bind('<<ListboxSelect>>', lambda e: self.refresh_fields())
+        # The bar is packed BEFORE the table and the table scrolls: with many fields the lines (two stacked
+        # picks on each DECIDE line) are taller than a laptop screen, and a packed table pushed Done off it.
+        self.bar=bar=FlowBar(self,padding=8); bar.pack(side='bottom',fill='x')
         Tooltip(bar.button('Done',self.ok),'Keep these choices and go back to the list. Nothing is written until you press Apply there.')
         Tooltip(bar.button('Ignore this row',self.skip),'Leave this row out of the import. Nothing is created or changed.')
         Tooltip(bar.button('Cancel',self.destroy),'Close without changing anything you chose for this row.')
+        self.fields_scroll=VScrollFrame(self,padding=(10,8)); self.fields_scroll.pack(fill='both',expand=True)
+        self.fields=self.fields_scroll.inner
         self.bind('<Escape>', lambda e: self.destroy())
-        self.build_fields(); fit_to_screen(self, min_w=620, min_h=420)
+        self.build_fields(); self.fields_scroll.fit_content(); fit_to_screen(self, min_w=620, min_h=420)
+    def refresh_fields(self):
+        """Rebuild the table for the picked expense and let the scroll area re-measure it."""
+        self.build_fields(); self.update_idletasks(); self.fields_scroll._sync()
     def _selected_candidate(self):
         sel=self.lb.curselection(); i=(sel[0] if sel else 0)-1
         return i if 0<=i<len(plan_pool(self.plan)) else None
     def build_fields(self):
         for w in self.fields.winfo_children(): w.destroy()
-        self.choice_vars={}
+        self.choice_vars={}; self.row_keep={}; self.bulk_bar=None
         i=self._selected_candidate()
         if i is None:
             ttk.Label(self.fields,text='It will be added as a new expense, exactly as Concur has it.').grid(row=0,column=0,sticky='w')
@@ -3656,46 +3794,59 @@ class ImportRowDialog(tk.Toplevel):
             ttk.Label(self.fields,text='Both copies already agree, so updating changes no fields. It just links the two.').grid(row=0,column=0,sticky='w')
             return
         decide=[r for r in rows if r[4]=='both']
-        banner=tk.Label(self.fields,padx=8,pady=4,anchor='w',
-                        text=(f"  Pick which value to keep for {len(decide)} field{'' if len(decide)==1 else 's'} (marked DECIDE)"
+        nd=len(decide)
+        banner=tk.Label(self.fields,padx=8,pady=4,anchor='w',justify='left',wraplength=560,
+                        text=(f"  Each line is one field, with its own choice. Pick a side on the DECIDE "
+                              f"line{'' if nd==1 else 's'}; the other lines are already settled."
                               if decide else '  Nothing to decide. The changes below happen when you press Apply.'),
                         background='#fff3cd' if decide else '#e6f4ea', foreground='#4a3a00' if decide else '#14532d')
         banner.grid(row=0,column=0,columnspan=5,sticky='ew',pady=(0,6))
-        for c,w in enumerate((62, 124, self.WRAP, self.WRAP, 122)): self.fields.columnconfigure(c,minsize=w)
+        for c,w in enumerate(self.COLS): self.fields.columnconfigure(c,minsize=w)
         for c,t in enumerate(('','Field','In Concur Buddy','In Concur','Keep')):
             ttk.Label(self.fields,text=t,font=self.bold).grid(row=1,column=c,sticky='w',padx=(0,10),pady=(0,2))
         ttk.Separator(self.fields,orient='horizontal').grid(row=2,column=0,columnspan=5,sticky='ew',pady=(0,4))
-        # One chip per row says what KIND of row it is, so "what do I actually have to do here" is a glance,
-        # not a read. Only DECIDE rows get a control; the other two are already settled by the rules.
+        # One chip per line says what KIND of line it is, so "what do I actually have to do here" is a glance,
+        # not a read. Every line ends in its own Keep cell, ruled off from the next, so each field reads as its
+        # own choice (asked for 2026-11-30): DECIDE lines get their own pick, the other two say why they're settled.
         chips={'both':('DECIDE','#fff3cd','#4a3a00'),'card':('LOCKED','#f1f3f4','#5f6368'),'blank':('FILL','#e8f0fe','#1a3d7c')}
-        for n,(f,old_v,new_v,default,why) in enumerate(rows, start=3):
+        settled={'card':"Concur's (from the card charge, can't change)",'blank':"Concur's (yours is empty)"}
+        self.row_keep={}
+        n=3
+        for f,old_v,new_v,default,why in rows:
             label,bg,fg=chips[why]
             tk.Label(self.fields,text=label,background=bg,foreground=fg,font=self.bold,
-                     padx=5,relief='solid',borderwidth=1).grid(row=n,column=0,sticky='nw',pady=3)
-            ttk.Label(self.fields,text=FIELD_LABELS.get(f,f),wraplength=120,
-                      font=self.bold if why=='both' else None).grid(row=n,column=1,sticky='nw',padx=(6,10),pady=3)
-            ttk.Label(self.fields,text=old_v or '—',wraplength=self.WRAP,foreground='#444').grid(row=n,column=2,sticky='nw',padx=(0,10),pady=3)
-            ttk.Label(self.fields,text=new_v or '—',wraplength=self.WRAP,foreground='#444').grid(row=n,column=3,sticky='nw',padx=(0,10),pady=3)
+                     padx=5,relief='solid',borderwidth=1).grid(row=n,column=0,sticky='nw',pady=4)
+            ttk.Label(self.fields,text=FIELD_LABELS.get(f,f),wraplength=112,
+                      font=self.bold if why=='both' else None).grid(row=n,column=1,sticky='nw',padx=(6,10),pady=4)
+            ttk.Label(self.fields,text=old_v or '—',wraplength=self.WRAP,foreground='#444').grid(row=n,column=2,sticky='nw',padx=(0,10),pady=4)
+            ttk.Label(self.fields,text=new_v or '—',wraplength=self.WRAP,foreground='#444').grid(row=n,column=3,sticky='nw',padx=(0,10),pady=4)
             if why!='both':
-                ttk.Label(self.fields,text='Concur',foreground='#777').grid(row=n,column=4,sticky='nw',pady=3)
-                continue
-            v=tk.StringVar(value=self.plan['choices'].get(f,default)); self.choice_vars[f]=v
-            box=ttk.Frame(self.fields); box.grid(row=n,column=4,sticky='nw',pady=2)
-            ttk.Radiobutton(box,text='Mine',variable=v,value='buddy').pack(side='left')
-            ttk.Radiobutton(box,text='Concur',variable=v,value='concur').pack(side='left',padx=(6,0))
-        end=len(rows)+3
-        ttk.Separator(self.fields,orient='horizontal').grid(row=end,column=0,columnspan=5,sticky='ew',pady=(6,4))
-        if self.choice_vars:
-            allbar=ttk.Frame(self.fields); allbar.grid(row=end+1,column=0,columnspan=5,sticky='w')
-            n=len(self.choice_vars)
-            ttk.Label(allbar,text=('This choice:' if n==1 else f'All {n} choices:')).pack(side='left',padx=(0,6))
-            ttk.Button(allbar,text='Use Concur\'s',width=16,command=lambda:self.set_all('concur')).pack(side='left')
-            ttk.Button(allbar,text='Keep mine',width=12,command=lambda:self.set_all('buddy')).pack(side='left',padx=4)
+                cell=ttk.Label(self.fields,text=settled[why],wraplength=100,foreground='#777')
+                cell.grid(row=n,column=4,sticky='nw',pady=4)
+            else:
+                v=tk.StringVar(value=self.plan['choices'].get(f,default)); self.choice_vars[f]=v
+                cell=ttk.Frame(self.fields); cell.grid(row=n,column=4,sticky='nw',pady=3)
+                ttk.Radiobutton(cell,text='Mine',variable=v,value='buddy').pack(anchor='w')
+                ttk.Radiobutton(cell,text="Concur's",variable=v,value='concur').pack(anchor='w')
+            self.row_keep[f]=cell
+            ttk.Separator(self.fields,orient='horizontal').grid(row=n+1,column=0,columnspan=5,sticky='ew')
+            n+=2
+        # The bulk buttons are a shortcut for the DECIDE lines only, so they show only when there are two or
+        # more of those, and say so. A FlowBar, so they wrap instead of clipping in a narrow window.
+        self.bulk_bar=None
+        if nd>=2:
+            self.bulk_bar=FlowBar(self.fields,padding=(0,6,0,0)); self.bulk_bar.grid(row=n,column=0,columnspan=5,sticky='ew')
+            self.bulk_bar.attach(ttk.Label(self.bulk_bar,text=f'Shortcut for the {nd} DECIDE lines only:'))
+            Tooltip(self.bulk_bar.button("All Concur's",lambda:self.set_all('concur')),
+                    "Set every DECIDE line to Concur's value. LOCKED and FILL lines are not affected.")
+            Tooltip(self.bulk_bar.button('All mine',lambda:self.set_all('buddy')),
+                    'Set every DECIDE line to your Concur Buddy value. LOCKED and FILL lines are not affected.')
         note=('LOCKED: Concur greys these out because they come from the card feed (the charge as the card '
               'company reported it), so Concur\'s copy is used.    FILL: empty in Concur Buddy, so Concur\'s value '
-              'fills it in.    DECIDE: both copies have a value and they differ. You choose.')
-        ttk.Label(self.fields,text=note,wraplength=560,foreground='#555').grid(row=end+2,column=0,columnspan=5,sticky='w',pady=(6,0))
+              'fills it in.    DECIDE: both copies have a value and they differ. You pick, on that line.')
+        ttk.Label(self.fields,text=note,wraplength=560,foreground='#555').grid(row=n+1,column=0,columnspan=5,sticky='w',pady=(6,0))
     def set_all(self, side):
+        """The bulk shortcut: every DECIDE line (the only ones with a choice) to one side."""
         for v in self.choice_vars.values(): v.set(side)
     def ok(self):
         i=self._selected_candidate()
@@ -4276,7 +4427,7 @@ class App(tk.Tk):
         # Every heading sorts. On the first heading only its check box selects all; its words sort by name
         # (2026-10-12) — _heading_press records where the click landed so the command can tell which.
         self.tree.heading('#0',text='Report / Expense',image=self.chk_img[False],anchor='w',command=self._name_heading_click)
-        for c,w in [('id',55),('date',95),('vendor',190),('amount',85),('status',120),('doc',92),('code',170),('purpose',210),('ready',60)]: self.tree.heading(c,text=c.title()); self.tree.column(c,width=w)
+        for c,w in [('id',55),('date',95),('vendor',190),('amount',85),('status',120),('doc',110),('code',170),('purpose',210),('ready',60)]: self.tree.heading(c,text=c.title()); self.tree.column(c,width=w)
         # The 'code' column shows the human-readable expense-type LABEL (not the bare GL number, which is
         # meaningless at a glance) — truncated by width is fine. Right-click-to-change-field is ROADMAP item 15.
         self.tree.heading('code', text='Expense Type')
@@ -4498,8 +4649,12 @@ class App(tk.Tk):
     def _docs(e):
         # Both docs can coexist on one record. With NEITHER attached the cell answers the only question that
         # matters — does this one actually owe a receipt, or is it under the limit and none of your problem?
+        # A NEEDED row also says who you are waiting on, who first, so a narrow column still shows the name.
         got='+'.join(x for x,p in [('Receipt', e['receipt_path']),('Invoice', e['invoice_path'])] if p)
-        return got or ('NEEDED' if needs_receipt(e) else 'not needed')
+        if got: return got
+        if not needs_receipt(e): return 'not needed'
+        who=q(e['receipt_from']).strip() if 'receipt_from' in e.keys() else ''  # column absent on pre-migration rows
+        return f'NEEDED: {who}' if who else 'NEEDED'
     def insert_exp(self,parent,e):
         self.tree.insert(parent,'end',iid=f"E{e['id']}", text='[Expense] '+e['vendor'], image=self.chk_img[False],
                          tags=('reimburse',) if reimbursement_due(e) else (('needreceipt',) if needs_receipt(e) else ()), values=(e['id'],e['transaction_date'],e['vendor'],money_part(e['amount']),e['status'],self._docs(e),(e['expense_type_label'] or e['expense_type_code'] or ''),e['business_purpose'] or '','✓' if e['status'] in ('Ready to file','Filed') else ''))
